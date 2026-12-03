@@ -8,26 +8,44 @@ import ServiceManagement
 struct Shortcut {
     var keyCode: UInt32
     var carbonModifiers: UInt32
-    var label: String
+    var keyName: String
 
     static let fallback = Shortcut(
         keyCode: UInt32(kVK_Space),
         carbonModifiers: UInt32(controlKey | optionKey | cmdKey),
-        label: "⌃⌥⌘Space")
+        keyName: "Space")
+
+    var label: String {
+        var text = ""
+        if carbonModifiers & UInt32(controlKey) != 0 { text += "⌃" }
+        if carbonModifiers & UInt32(optionKey) != 0  { text += "⌥" }
+        if carbonModifiers & UInt32(shiftKey) != 0   { text += "⇧" }
+        if carbonModifiers & UInt32(cmdKey) != 0     { text += "⌘" }
+        return text + keyName
+    }
+
+    /// The same shortcut with Shift flipped. It hops the other way.
+    var reversed: Shortcut {
+        Shortcut(keyCode: keyCode, carbonModifiers: carbonModifiers ^ UInt32(shiftKey), keyName: keyName)
+    }
 
     static func load() -> Shortcut {
         let d = UserDefaults.standard
-        guard let label = d.string(forKey: "shortcutLabel") else { return fallback }
+        guard d.object(forKey: "shortcutKeyCode") != nil else { return fallback }
+        // Version 1 saved only the full label, such as "⌃⌥⌘Space".
+        let keyName = d.string(forKey: "shortcutKeyName")
+            ?? String((d.string(forKey: "shortcutLabel") ?? "?").filter { !"⌃⌥⇧⌘".contains($0) })
         return Shortcut(keyCode: UInt32(d.integer(forKey: "shortcutKeyCode")),
                         carbonModifiers: UInt32(d.integer(forKey: "shortcutModifiers")),
-                        label: label)
+                        keyName: keyName)
     }
 
     func save() {
         let d = UserDefaults.standard
         d.set(Int(keyCode), forKey: "shortcutKeyCode")
         d.set(Int(carbonModifiers), forKey: "shortcutModifiers")
-        d.set(label, forKey: "shortcutLabel")
+        d.set(keyName, forKey: "shortcutKeyName")
+        d.removeObject(forKey: "shortcutLabel")
     }
 }
 
@@ -37,13 +55,11 @@ extension Shortcut {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard !flags.intersection([.command, .option, .control]).isEmpty else { return nil }
         var mods: UInt32 = 0
-        var text = ""
-        if flags.contains(.control) { mods |= UInt32(controlKey); text += "⌃" }
-        if flags.contains(.option)  { mods |= UInt32(optionKey);  text += "⌥" }
-        if flags.contains(.shift)   { mods |= UInt32(shiftKey);   text += "⇧" }
-        if flags.contains(.command) { mods |= UInt32(cmdKey);     text += "⌘" }
-        self.init(keyCode: UInt32(event.keyCode), carbonModifiers: mods,
-                  label: text + Shortcut.keyName(event))
+        if flags.contains(.control) { mods |= UInt32(controlKey) }
+        if flags.contains(.option)  { mods |= UInt32(optionKey) }
+        if flags.contains(.shift)   { mods |= UInt32(shiftKey) }
+        if flags.contains(.command) { mods |= UInt32(cmdKey) }
+        self.init(keyCode: UInt32(event.keyCode), carbonModifiers: mods, keyName: Shortcut.keyName(event))
     }
 
     private static let namedKeys: [Int: String] = [
@@ -64,32 +80,39 @@ extension Shortcut {
 // MARK: - Global hotkey (Carbon; needs no Accessibility permission)
 
 final class HotkeyManager {
-    var onPress: (() -> Void)?
-    private var ref: EventHotKeyRef?
+    /// Called with the id the pressed shortcut was registered under.
+    var onPress: ((UInt32) -> Void)?
+    private var refs: [EventHotKeyRef] = []
     private var handlerInstalled = false
 
     /// Returns false if the shortcut could not be registered (for example, another app owns it).
-    func register(_ shortcut: Shortcut) -> Bool {
-        unregister()
+    func register(_ shortcut: Shortcut, id: UInt32) -> Bool {
         if !handlerInstalled {
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                      eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+                var hotkeyID = EventHotKeyID()
+                GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                  EventParamType(typeEventHotKeyID), nil,
+                                  MemoryLayout<EventHotKeyID>.size, nil, &hotkeyID)
                 let me = Unmanaged<HotkeyManager>.fromOpaque(userData!).takeUnretainedValue()
-                MainActor.assumeIsolated { me.onPress?() }
+                MainActor.assumeIsolated { me.onPress?(hotkeyID.id) }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
             handlerInstalled = true
         }
-        let id = EventHotKeyID(signature: OSType(0x4348_4F50), id: 1) // 'CHOP'
-        let status = RegisterEventHotKey(shortcut.keyCode, shortcut.carbonModifiers, id,
+        var ref: EventHotKeyRef?
+        let hotkeyID = EventHotKeyID(signature: OSType(0x4348_4F50), id: id) // 'CHOP'
+        let status = RegisterEventHotKey(shortcut.keyCode, shortcut.carbonModifiers, hotkeyID,
                                          GetApplicationEventTarget(), 0, &ref)
-        return status == noErr
+        guard status == noErr, let ref else { return false }
+        refs.append(ref)
+        return true
     }
 
-    func unregister() {
-        if let ref { UnregisterEventHotKey(ref) }
-        ref = nil
+    func unregisterAll() {
+        refs.forEach { UnregisterEventHotKey($0) }
+        refs.removeAll()
     }
 }
 
@@ -104,16 +127,17 @@ enum DisplayHop {
         }
     }
 
-    /// Moves the pointer to the same relative spot on the next display.
+    /// Moves the pointer to the same relative spot on the next display, or the previous one if `reverse`.
     /// Returns the display and point it moved to (Cocoa coordinates), or nil if there is only one display.
-    static func hop() -> (screen: NSScreen, point: NSPoint)? {
+    static func hop(reverse: Bool = false) -> (screen: NSScreen, point: NSPoint)? {
         let screens = orderedScreens()
         guard screens.count > 1 else { return nil }
 
         let p = NSEvent.mouseLocation
         guard let from = screen(containing: p, in: screens),
               let index = screens.firstIndex(of: from) else { return nil }
-        let to = screens[(index + 1) % screens.count]
+        let step = reverse ? screens.count - 1 : 1
+        let to = screens[(index + step) % screens.count]
 
         let f = from.frame, t = to.frame
         let rx = (p.x - f.minX) / f.width
@@ -224,11 +248,44 @@ enum WindowFocus {
 
 // MARK: - Visual flash
 
+enum FlashColor: String, CaseIterable {
+    case lime, cyan, pink, orange, yellow, red, accent
+
+    var title: String { self == .accent ? "System Accent" : rawValue.capitalized }
+
+    var color: NSColor {
+        switch self {
+        case .lime:   NSColor(srgbRed: 0.55, green: 0.95, blue: 0.15, alpha: 1)
+        case .cyan:   NSColor(srgbRed: 0.10, green: 0.85, blue: 1.00, alpha: 1)
+        case .pink:   NSColor(srgbRed: 1.00, green: 0.30, blue: 0.75, alpha: 1)
+        case .orange: NSColor(srgbRed: 1.00, green: 0.55, blue: 0.05, alpha: 1)
+        case .yellow: NSColor(srgbRed: 1.00, green: 0.88, blue: 0.10, alpha: 1)
+        case .red:    NSColor(srgbRed: 1.00, green: 0.22, blue: 0.22, alpha: 1)
+        case .accent: .controlAccentColor
+        }
+    }
+
+    /// A small filled circle for the menu.
+    var swatch: NSImage {
+        let color = self.color
+        return NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+            color.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
+            return true
+        }
+    }
+
+    static var saved: FlashColor {
+        get { FlashColor(rawValue: UserDefaults.standard.string(forKey: "flashColor") ?? "") ?? .lime }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "flashColor") }
+    }
+}
+
 final class FlashView: NSView {
-    init(size: NSSize, pointer: NSPoint, scale: CGFloat) {
+    init(size: NSSize, pointer: NSPoint, scale: CGFloat, color nsColor: NSColor) {
         super.init(frame: NSRect(origin: .zero, size: size))
         wantsLayer = true
-        let color = NSColor(srgbRed: 0.55, green: 0.95, blue: 0.15, alpha: 1).cgColor // lime green
+        let color = nsColor.cgColor
 
         let border = CAShapeLayer()
         border.contentsScale = scale
@@ -265,7 +322,7 @@ final class Flasher {
     private var window: NSWindow?
     private var generation = 0
 
-    func flash(on screen: NSScreen, pointer: NSPoint) {
+    func flash(on screen: NSScreen, pointer: NSPoint, color: NSColor) {
         generation += 1
         let current = generation
         window?.orderOut(nil)
@@ -281,7 +338,7 @@ final class Flasher {
         w.isReleasedWhenClosed = false
         w.contentView = FlashView(size: frame.size,
                                   pointer: NSPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY),
-                                  scale: screen.backingScaleFactor)
+                                  scale: screen.backingScaleFactor, color: color)
         w.setFrame(frame, display: false)
         w.orderFrontRegardless()
         window = w
@@ -364,12 +421,20 @@ final class ShortcutRecorder: NSObject, NSWindowDelegate {
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private enum HotkeyID {
+        static let next: UInt32 = 1
+        static let previous: UInt32 = 2
+    }
+
     private let hotkey = HotkeyManager()
     private let flasher = Flasher()
     private let recorder = ShortcutRecorder()
     private var shortcut = Shortcut.load()
+    private var reverseRegistered = false
     private var statusItem: NSStatusItem?
-    private lazy var hopItem = NSMenuItem(title: "", action: #selector(hop), keyEquivalent: "")
+    private var colorItems: [NSMenuItem] = []
+    private lazy var nextItem = NSMenuItem(title: "", action: #selector(hopNext), keyEquivalent: "")
+    private lazy var previousItem = NSMenuItem(title: "", action: #selector(hopPrevious), keyEquivalent: "")
     private lazy var loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin),
                                             keyEquivalent: "")
     private lazy var focusItem = NSMenuItem(title: "Focus Window Under Cursor", action: #selector(toggleFocus),
@@ -382,8 +447,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // `CursorHop --once` hops one time and quits, for use from scripts or other tools.
+        // Add `--reverse` to hop to the previous display.
         if CommandLine.arguments.contains("--once") {
-            hop()
+            hop(reverse: CommandLine.arguments.contains("--reverse"))
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) }
             return
         }
@@ -393,12 +459,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                      accessibilityDescription: "CursorHop")
         let menu = NSMenu()
         menu.delegate = self
-        hopItem.target = self
-        loginItem.target = self
-        focusItem.target = self
-        menu.addItem(hopItem)
+        for menuItem in [nextItem, previousItem, focusItem, loginItem] { menuItem.target = self }
+        menu.addItem(nextItem)
+        menu.addItem(previousItem)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Change Shortcut…", action: #selector(changeShortcut), keyEquivalent: "")
             .target = self
+        menu.addItem(makeColorMenu())
         menu.addItem(focusItem)
         menu.addItem(loginItem)
         menu.addItem(.separator())
@@ -407,8 +474,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         statusItem = item
 
-        hotkey.onPress = { [weak self] in self?.hop() }
-        if !hotkey.register(shortcut) {
+        hotkey.onPress = { [weak self] id in self?.hop(reverse: id == HotkeyID.previous) }
+        if !registerHotkeys(shortcut) {
             showAlert("\(shortcut.label) is already in use. Choose another shortcut from the menu bar icon.")
         }
         if focusEnabled && !WindowFocus.isTrusted { WindowFocus.requestPermission() }
@@ -417,19 +484,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) { refreshMenu() }
 
+    private func makeColorMenu() -> NSMenuItem {
+        let submenu = NSMenu()
+        colorItems = FlashColor.allCases.map { color in
+            let colorItem = NSMenuItem(title: color.title, action: #selector(pickColor(_:)), keyEquivalent: "")
+            colorItem.target = self
+            colorItem.representedObject = color.rawValue
+            colorItem.image = color.swatch
+            submenu.addItem(colorItem)
+            return colorItem
+        }
+        let parent = NSMenuItem(title: "Color", action: nil, keyEquivalent: "")
+        parent.submenu = submenu
+        return parent
+    }
+
     private func refreshMenu() {
-        hopItem.title = "Hop to Next Display (\(shortcut.label))"
+        nextItem.title = "Hop to Next Display (\(shortcut.label))"
+        previousItem.title = reverseRegistered ? "Hop to Previous Display (\(shortcut.reversed.label))"
+                                               : "Hop to Previous Display"
+        let saved = FlashColor.saved.rawValue
+        for colorItem in colorItems {
+            colorItem.state = colorItem.representedObject as? String == saved ? .on : .off
+        }
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         focusItem.state = focusEnabled ? .on : .off
     }
 
-    @objc private func hop() {
-        guard let result = DisplayHop.hop() else { NSSound.beep(); return }
-        flasher.flash(on: result.screen, pointer: result.point)
+    /// Registers the shortcut, plus the same keys with Shift flipped to hop back.
+    /// Returns false if the main shortcut is taken.
+    private func registerHotkeys(_ s: Shortcut) -> Bool {
+        hotkey.unregisterAll()
+        reverseRegistered = false
+        guard hotkey.register(s, id: HotkeyID.next) else { return false }
+        reverseRegistered = hotkey.register(s.reversed, id: HotkeyID.previous)
+        if !reverseRegistered {
+            showAlert("\(s.reversed.label) is already in use, so adding Shift won't hop back.")
+        }
+        return true
+    }
+
+    @objc private func hopNext() { hop(reverse: false) }
+    @objc private func hopPrevious() { hop(reverse: true) }
+
+    private func hop(reverse: Bool) {
+        guard let result = DisplayHop.hop(reverse: reverse) else { NSSound.beep(); return }
+        flasher.flash(on: result.screen, pointer: result.point, color: FlashColor.saved.color)
         if focusEnabled {
             // Next run loop pass, so the flash draws first.
             let point = DisplayHop.quartzPoint(result.point)
             DispatchQueue.main.async { WindowFocus.focusWindow(at: point) }
+        }
+    }
+
+    @objc private func pickColor(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let color = FlashColor(rawValue: raw) else { return }
+        FlashColor.saved = color
+        refreshMenu()
+        // Preview the new color on the display the cursor is on.
+        let p = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) {
+            flasher.flash(on: screen, pointer: p, color: color.color)
         }
     }
 
@@ -440,19 +555,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func changeShortcut() {
-        hotkey.unregister()
+        hotkey.unregisterAll()
         recorder.record { [weak self] new in
             guard let self else { return }
-            if let new {
-                if self.hotkey.register(new) {
-                    self.shortcut = new
-                    new.save()
-                } else {
-                    self.showAlert("\(new.label) is already in use. Try another one.")
-                    _ = self.hotkey.register(self.shortcut)
-                }
+            if let new, self.registerHotkeys(new) {
+                self.shortcut = new
+                new.save()
             } else {
-                _ = self.hotkey.register(self.shortcut)
+                if let new { self.showAlert("\(new.label) is already in use. Try another one.") }
+                _ = self.registerHotkeys(self.shortcut)
             }
             self.refreshMenu()
         }
